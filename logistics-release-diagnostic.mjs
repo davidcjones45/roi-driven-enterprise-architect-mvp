@@ -63,7 +63,7 @@ export function analyzeCase(input){
    if(ea.length>1||eb.length>1)reason='Ambiguous repeated events; reconstruct episode before calculation.';
    else if(!ea.length||!eb.length){reason='Missing endpoint; no interval inferred.';censored=ea.length&&!eb.length?1:0;}
    else if(events.some(e=>e.event_type==='EXCEPTION_REOPENED')&&name==='resolution')reason='Reopened episode; final closure unresolved.';
-   else{value=mins(ea[0].occurred_at,eb[0].occurred_at);if(!lateness&&value<0){reason='Negative interval / clock conflict.';value=null;}else if(lateness)value=Math.max(0,value);}
+   else{value=mins(ea[0].occurred_at,eb[0].occurred_at);if(!lateness&&value<0){reason='Negative interval requires independent review.';value=null;}else if(lateness)value=Math.max(0,value);}
    const refs=[...ea,...eb].map(e=>e.evidence_ref).filter(Boolean);
    if(reason)flags.push(`${name}: ${reason}`);
    return rows[name]={value,unit:'minutes',eligible_n:value===null?0:1,excluded_n:value===null&&!censored?1:0,censored_n:censored,evidence_refs:refs,definition_version:1,quality_flags:reason?[reason]:[]};
@@ -79,7 +79,7 @@ export function analyzeCase(input){
  });
  const summary=Object.fromEntries(Object.keys(byShipment[0]?.rows||{}).map(k=>{const records=byShipment.map(s=>s.rows[k]),values=records.map(r=>r.value).filter(v=>v!==null);return [k,{p50:nearestRank(values,.5),p90:nearestRank(values,.9),eligible_n:values.length,excluded_n:records.reduce((n,r)=>n+r.excluded_n,0),censored_n:records.reduce((n,r)=>n+r.censored_n,0),method:'nearest rank',unit:'minutes'}];}));
  const overlapping=c.taskIntervals.some((a,i)=>c.taskIntervals.slice(i+1).some(b=>a.role===b.role&&Date.parse(a.started_at)<Date.parse(b.ended_at)&&Date.parse(b.started_at)<Date.parse(a.ended_at)));
- return {synthetic:true,caseId:c.id,revision:c.revision,readiness:readiness(c),shipments:byShipment,summary,laborMinutes:overlapping||!c.taskIntervals.length?null:c.taskIntervals.reduce((n,t)=>n+mins(t.started_at,t.ended_at),0),laborFlags:overlapping?['Concurrent same-role tasks; allocation unresolved.']:!c.taskIntervals.length?['No labor evidence.']:[],provesRealImprovement:false};
+ return {eventView:'retrospective',synthetic:true,caseId:c.id,revision:c.revision,readiness:readiness(c),shipments:byShipment,summary,laborMinutes:overlapping||!c.taskIntervals.length?null:c.taskIntervals.reduce((n,t)=>n+mins(t.started_at,t.ended_at),0),laborFlags:overlapping?['Concurrent same-role tasks; allocation unresolved.']:!c.taskIntervals.length?['No labor evidence.']:[],provesRealImprovement:false};
 }
 export function economics(c,{includeFee=true,chargesVerified=false}={}){
  const e=c.economics,capacityHours=e.monthlyExceptions*e.activeMinutesSaved/60,capacityEquivalent=capacityHours*e.loadedRate;
@@ -123,4 +123,54 @@ export function recordReview(input,{kind,reviewer,rationale,confirmed,choice,evi
   else throw Error('Unknown review kind.');
  }
  return c;
+}
+
+// Read-only interpretation of the synthetic event timeline.
+// Findings are reviewer inputs, never inferred from free text or a missing event.
+export function reviewTimeline(input, findings = [], view = 'asRecorded') {
+  if (!['asRecorded','retrospective'].includes(view)) throw Error('Unknown timeline view');
+  const c = validateCase(input);
+  const cutoff = Date.parse(c.cutoff);
+  const late = e => Date.parse(e.recorded_at) > cutoff;
+  const occurred = c.events.filter(e => Date.parse(e.occurred_at) <= cutoff);
+  c.events = occurred.filter(e => view === 'retrospective' || !late(e));
+  const metrics = analyzeCase(c);
+  const pairs = {...PAIRS, handoffSequence:['HANDOFF_SENT','HANDOFF_ACKNOWLEDGED']};
+  const evidence = new Map(c.evidence.map(e => [e.id,e]));
+  const shipments = metrics.shipments.map((s,index) => {
+    const events = c.events.filter(e => e.shipment_id === s.shipmentId);
+    const intervals = {};
+    for (const [key,[a,b]] of Object.entries(pairs)) {
+      const left = events.filter(e => e.event_type === a);
+      const right = events.filter(e => e.event_type === b);
+      const endpoints = [...left,...right];
+      const repeated = left.length>1 || right.length>1;
+      const missing = !left.length || !right.length;
+      const signedMinutes = repeated || missing ? null : mins(left[0].occurred_at,right[0].occurred_at);
+      const permitted = new Set();
+      if (!repeated && c.shipments[index].scope_class==='IN_SCOPE') {
+        if (!left.length && right.length===1 && key==='reviewToRelease') permitted.add('confirmedOmission');
+        if (signedMinutes!==null && signedMinutes<0) {
+          for (const k of ['verifiedDeviation','permittedSequence','verifiedClockError']) permitted.add(k);
+          if (key==='handoffSequence') permitted.add('verifiedOtherChannel');
+        }
+      }
+      const supported = findings.filter(f =>
+        f.caseId===c.id && f.revision===c.revision && f.shipmentId===s.shipmentId &&
+        f.metric===key && f.confirmed===true && present(f.reviewer) && present(f.rationale) &&
+        evidence.has(f.ref) && !endpoints.some(e=>e.evidence_ref===f.ref) &&
+        iso(f.reviewedAt) && Date.parse(f.reviewedAt)<=cutoff &&
+        permitted.has(f.finding) && Array.isArray(f.eventIds) &&
+        f.eventIds.length===endpoints.length && endpoints.every(e=>f.eventIds.includes(e.id)));
+      const unique = new Set(supported.map(f=>f.finding));
+      intervals[key] = {signedMinutes,
+        observation: repeated?'ambiguous':missing?'missing':signedMinutes<0?'reversed':'ordered',
+        interpretation: unique.size===1 ? supported[0].finding : unique.size>1?'conflicting':'unresolved',
+        evidence: supported.map(f=>({...structuredClone(f),locator:evidence.get(f.ref).locator})),
+        endpoints:endpoints.map(e=>({...e, recordingLagMinutes:mins(e.occurred_at,e.recorded_at)}))};
+    }
+    return {shipmentId:s.shipmentId,intervals,metrics:s.rows,handoff:s.handoff};
+  });
+  return {view,cutoff:c.cutoff,shipments,summary:metrics.summary,
+    laterRecordCount:occurred.filter(late).length,confersAuthority:false};
 }
